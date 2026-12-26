@@ -7,9 +7,11 @@ use quick_xml::Reader;
 
 pub use read::ReadError;
 pub use types::*;
+pub use write::{write, WriteError};
 
 mod read;
 mod types;
+mod write;
 
 /// Read the content of TCX xml data into TrainingCenterDatabase structure
 /// ```

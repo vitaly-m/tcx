@@ -1,10 +1,10 @@
 # TCX
 
-The rust library to interact with XML files in TCX format. The implementation is based on
+The Rust library to interact with XML files in TCX format. The implementation is based on
 [TrainingCenterDatabasev2](https://www8.garmin.com/xmlschemas/TrainingCenterDatabasev2.xsd) and
 [ActivityExtensionv2](https://www8.garmin.com/xmlschemas/ActivityExtensionv2.xsd) schemas.
 
-## Supported High Level Types
+## Supported high-level types
 
 Types mentioned below are supported with all required subtypes for them:
 
@@ -12,6 +12,69 @@ Types mentioned below are supported with all required subtypes for them:
 * AbstractSource_t
     * Device_t
     * Application_t
+* Workouts, Courses, Folders, and MultiSportSession values representable by the public model
 * Extensions:
-    * ActivityTrackpointExtension_t
-    * ActivityLapExtension_t
+    * ActivityTrackpointExtension_t (TPX)
+    * ActivityLapExtension_t (LX)
+
+## Streaming writer
+
+`quick_tcx::write` serializes a borrowed `TrainingCenterDatabase` directly to any
+`std::io::Write` destination. It emits XML incrementally and returns a structured
+`WriteError`; model errors include the field path, and destination I/O errors retain
+their source error.
+
+```rust
+let db = quick_tcx::TrainingCenterDatabase {
+    folders: None,
+    activity_list: None,
+    workout_list: None,
+    course_list: None,
+    author: None,
+};
+let mut xml = Vec::new();
+quick_tcx::write(&db, &mut xml)?;
+# Ok::<(), quick_tcx::WriteError>(())
+```
+
+The writer covers all values representable by the existing public model, including
+TPX/LX extensions and XSD enum spellings. It validates required values, rejects
+non-finite floats, escapes text and attributes, and preserves fractional seconds in
+`dateTime` values.
+
+### `full_model` and round-trip boundary
+
+`full_model` means **write coverage for every value representable by the public
+model**, not a universal `read(write(db))` equality guarantee. The existing reader
+still handles only its original activity/author subset. Workouts, Courses, Folders,
+MultiSportSession, arbitrary XSD extensions, and reader/model gaps are not promised
+to round-trip. In particular, the reader does not currently handle every optional
+source field emitted by the writer (for example `Build.Builder`).
+
+The model cannot represent every XSD construct. Multiple tracks are flattened into
+one track for the model's trackpoint vector, only one course point can be stored,
+and distinct FirstSport/NextSport values are not independently representable. The
+writer maps the first multi-sport activity to FirstSport and subsequent activities
+to NextSport, and returns a contextual error for an unrepresentable FirstSport
+transition instead of dropping it. `ScheduledOn` and `Week.StartDay` use the XSD
+`date` representation (calendar date only).
+
+## Local and release usage
+
+For a local checkout, use a path dependency:
+
+```toml
+[dependencies]
+quick_tcx = { path = "../tcx" }
+```
+
+After the separately approved crate publication, consumers should use the published
+`quick_tcx` version in `[dependencies]`. This change does not publish a crate or update
+any application dependency; that is a separate final delivery stage.
+
+## Verification boundary
+
+Structural tests and official-XSD validation of the synthetic full-model document are
+not a substitute for real Garmin reference fixtures or a Garmin importer. Those
+inputs, application manual/REST/Polar import checks, and an owner-approved numeric
+write-performance target remain explicit pending gates unless separately recorded.

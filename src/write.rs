@@ -5,13 +5,14 @@
 //! universal full-model round-trip: the existing reader supports only a subset
 //! of the model, and some XSD constructs cannot be represented by that model.
 
+use std::collections::HashMap;
 use std::io::Write as IoWrite;
 use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use regex::Regex;
 use thiserror::Error;
-use validator::Validate;
 
 use crate::types::*;
 
@@ -75,6 +76,337 @@ fn xml_error(path: &str, error: quick_xml::Error) -> WriteError {
             path: path.to_string(),
             source,
         },
+    }
+}
+
+lazy_static! {
+    static ref XML_PART_NUMBER_PATTERN: Regex =
+        Regex::new(r"^[\p{Lu}\d]{3}-[\p{Lu}\d]{5}-[\p{Lu}\d]{2}$").unwrap();
+}
+
+/// Apply the XML Schema `whiteSpace="collapse"` facet for Token_t-derived
+/// values. Only XML whitespace characters participate in this normalization.
+fn collapse_xml_token(value: &str) -> String {
+    value
+        .split(|character| [' ', '\t', '\n', '\r'].contains(&character))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn insert_unique(
+    keys: &mut HashMap<String, String>,
+    key: String,
+    path: String,
+    kind: &str,
+) -> Result<(), WriteError> {
+    if let Some(previous) = keys.get(&key) {
+        return Err(WriteError::model(
+            path,
+            format!("duplicate {}; first defined at '{}'", kind, previous),
+        ));
+    }
+    keys.insert(key, path);
+    Ok(())
+}
+
+/// Indexes the XSD key/keyref/unique constraints which span the document.
+/// Collection is separate from emission so invalid relationships return a
+/// contextual model error before any output is written.
+#[derive(Default)]
+struct DocumentIndex {
+    activity_ids: HashMap<String, String>,
+    multi_sport_ids: HashMap<String, String>,
+    workout_names: HashMap<String, String>,
+    course_names: HashMap<String, String>,
+    activity_refs: Vec<(String, String)>,
+    multi_sport_refs: Vec<(String, String)>,
+    workout_refs: Vec<(String, String)>,
+    course_refs: Vec<(String, String)>,
+}
+
+impl DocumentIndex {
+    fn validate(db: &TrainingCenterDatabase) -> Result<(), WriteError> {
+        let mut index = Self::default();
+        index.collect(db)?;
+        index.validate_references()
+    }
+
+    fn collect(&mut self, db: &TrainingCenterDatabase) -> Result<(), WriteError> {
+        let root = "TrainingCenterDatabase";
+        if let Some(folders) = &db.folders {
+            self.collect_folders(folders, &field_path(root, "Folders"))?;
+        }
+        if let Some(list) = &db.activity_list {
+            let path = field_path(root, "Activities");
+            for (index, activity) in list.activities.iter().enumerate() {
+                let activity_path = indexed_path(&field_path(&path, "Activity"), index);
+                insert_unique(
+                    &mut self.activity_ids,
+                    format_datetime(&activity.id),
+                    field_path(&activity_path, "Id"),
+                    "activity ID",
+                )?;
+            }
+            for (index, session) in list.multi_sport_sessions.iter().enumerate() {
+                if let Some(id) = &session.id {
+                    let session_path = indexed_path(&field_path(&path, "MultiSportSession"), index);
+                    insert_unique(
+                        &mut self.multi_sport_ids,
+                        format_datetime(id),
+                        field_path(&session_path, "Id"),
+                        "multi-sport session ID",
+                    )?;
+                }
+            }
+        }
+        if let Some(list) = &db.workout_list {
+            let path = field_path(root, "Workouts");
+            if let Some(workouts) = &list.workouts {
+                for (index, workout) in workouts.iter().enumerate() {
+                    let workout_path = indexed_path(&field_path(&path, "Workout"), index);
+                    if let Some(name) = &workout.name {
+                        validate_restricted_token(&field_path(&workout_path, "Name"), name, 15)?;
+                        insert_unique(
+                            &mut self.workout_names,
+                            collapse_xml_token(name),
+                            field_path(&workout_path, "Name"),
+                            "workout name",
+                        )?;
+                    }
+                    let mut step_ids = HashMap::new();
+                    if let Some(steps) = &workout.steps {
+                        for (step_index, step) in steps.iter().enumerate() {
+                            let step_path =
+                                indexed_path(&field_path(&workout_path, "Step"), step_index);
+                            Self::collect_step_ids(step, &step_path, &mut step_ids)?;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(list) = &db.course_list {
+            let path = field_path(root, "Courses");
+            if let Some(courses) = &list.cources {
+                for (index, course) in courses.iter().enumerate() {
+                    if let Some(name) = &course.name {
+                        let course_path = indexed_path(&field_path(&path, "Course"), index);
+                        validate_restricted_token(&field_path(&course_path, "Name"), name, 15)?;
+                        insert_unique(
+                            &mut self.course_names,
+                            collapse_xml_token(name),
+                            field_path(&course_path, "Name"),
+                            "course name",
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_folders(&mut self, folders: &Folders, path: &str) -> Result<(), WriteError> {
+        if let Some(history) = &folders.history {
+            self.collect_history(history, &field_path(path, "History"))?;
+        }
+        if let Some(workouts) = &folders.workouts {
+            self.collect_workout_folders(workouts, &field_path(path, "Workouts"))?;
+        }
+        if let Some(courses) = &folders.courses {
+            self.collect_course_folders(courses, &field_path(path, "Courses"))?;
+        }
+        Ok(())
+    }
+
+    fn collect_history(&mut self, history: &History, path: &str) -> Result<(), WriteError> {
+        if let Some(folder) = &history.running {
+            self.collect_history_folder(folder, &field_path(path, "Running"))?;
+        }
+        if let Some(folder) = &history.biking {
+            self.collect_history_folder(folder, &field_path(path, "Biking"))?;
+        }
+        if let Some(folder) = &history.other {
+            self.collect_history_folder(folder, &field_path(path, "Other"))?;
+        }
+        if let Some(folder) = &history.multi_sport {
+            self.collect_multi_sport_folder(folder, &field_path(path, "MultiSport"))?;
+        }
+        Ok(())
+    }
+
+    fn collect_history_folder(
+        &mut self,
+        folder: &HistoryFolder,
+        path: &str,
+    ) -> Result<(), WriteError> {
+        if let Some(children) = &folder.folders {
+            for (index, child) in children.iter().enumerate() {
+                let child_path = indexed_path(&field_path(path, "Folder"), index);
+                self.collect_history_folder(child, &child_path)?;
+            }
+        }
+        if let Some(refs) = &folder.activity_refs {
+            for (index, id) in refs.iter().enumerate() {
+                let ref_path = indexed_path(&field_path(path, "ActivityRef"), index);
+                self.activity_refs
+                    .push((format_datetime(id), field_path(&ref_path, "Id")));
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_multi_sport_folder(
+        &mut self,
+        folder: &MultiSportFolder,
+        path: &str,
+    ) -> Result<(), WriteError> {
+        if let Some(children) = &folder.folders {
+            for (index, child) in children.iter().enumerate() {
+                let child_path = indexed_path(&field_path(path, "Folder"), index);
+                self.collect_multi_sport_folder(child, &child_path)?;
+            }
+        }
+        if let Some(refs) = &folder.multisport_activity_refs {
+            for (index, id) in refs.iter().enumerate() {
+                let ref_path = indexed_path(&field_path(path, "MultisportActivityRef"), index);
+                self.multi_sport_refs
+                    .push((format_datetime(id), field_path(&ref_path, "Id")));
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_workout_folders(
+        &mut self,
+        folders: &Workouts,
+        path: &str,
+    ) -> Result<(), WriteError> {
+        if let Some(folder) = &folders.running {
+            self.collect_workout_folder(folder, &field_path(path, "Running"))?;
+        }
+        if let Some(folder) = &folders.biking {
+            self.collect_workout_folder(folder, &field_path(path, "Biking"))?;
+        }
+        if let Some(folder) = &folders.other {
+            self.collect_workout_folder(folder, &field_path(path, "Other"))?;
+        }
+        Ok(())
+    }
+
+    fn collect_workout_folder(
+        &mut self,
+        folder: &WorkoutFolder,
+        path: &str,
+    ) -> Result<(), WriteError> {
+        // WorkoutFolder_t declares SubFolderNamesMustBeUnique for direct
+        // child Folder elements at every nesting level.
+        let mut child_names = HashMap::new();
+        if let Some(children) = &folder.folders {
+            for (index, child) in children.iter().enumerate() {
+                let child_path = indexed_path(&field_path(path, "Folder"), index);
+                if let Some(name) = &child.name {
+                    insert_unique(
+                        &mut child_names,
+                        name.clone(),
+                        field_path(&child_path, "Name"),
+                        "workout folder name",
+                    )?;
+                }
+                self.collect_workout_folder(child, &child_path)?;
+            }
+        }
+        if let Some(refs) = &folder.workout_name_refs {
+            for (index, id) in refs.iter().enumerate() {
+                let ref_path = indexed_path(&field_path(path, "WorkoutNameRef"), index);
+                validate_restricted_token(&field_path(&ref_path, "Id"), id, 15)?;
+                self.workout_refs
+                    .push((collapse_xml_token(id), field_path(&ref_path, "Id")));
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_course_folders(&mut self, folders: &Courses, path: &str) -> Result<(), WriteError> {
+        if let Some(folder) = &folders.course_folder {
+            self.collect_course_folder(folder, &field_path(path, "CourseFolder"))?;
+        }
+        Ok(())
+    }
+
+    fn collect_course_folder(
+        &mut self,
+        folder: &CourseFolder,
+        path: &str,
+    ) -> Result<(), WriteError> {
+        if let Some(children) = &folder.folders {
+            for (index, child) in children.iter().enumerate() {
+                let child_path = indexed_path(&field_path(path, "Folder"), index);
+                self.collect_course_folder(child, &child_path)?;
+            }
+        }
+        if let Some(refs) = &folder.course_name_refs {
+            for (index, id) in refs.iter().enumerate() {
+                let ref_path = indexed_path(&field_path(path, "CourseNameRef"), index);
+                validate_restricted_token(&field_path(&ref_path, "Id"), id, 15)?;
+                self.course_refs
+                    .push((collapse_xml_token(id), field_path(&ref_path, "Id")));
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_step_ids(
+        step: &StepType,
+        path: &str,
+        seen: &mut HashMap<String, String>,
+    ) -> Result<(), WriteError> {
+        match step {
+            StepType::Step(step) => {
+                if let Some(id) = step.step_id {
+                    insert_unique(seen, id.to_string(), field_path(path, "StepId"), "step ID")?;
+                }
+            }
+            StepType::Repeat(repeat) => {
+                if let Some(id) = repeat.step_id {
+                    insert_unique(seen, id.to_string(), field_path(path, "StepId"), "step ID")?;
+                }
+                if let Some(children) = &repeat.children {
+                    for (index, child) in children.iter().enumerate() {
+                        let child_path = indexed_path(&field_path(path, "Child"), index);
+                        Self::collect_step_ids(child, &child_path, seen)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_references(&self) -> Result<(), WriteError> {
+        Self::validate_reference_set(&self.activity_ids, &self.activity_refs, "ActivityRef")?;
+        Self::validate_reference_set(
+            &self.multi_sport_ids,
+            &self.multi_sport_refs,
+            "MultisportActivityRef",
+        )?;
+        Self::validate_reference_set(&self.workout_names, &self.workout_refs, "WorkoutNameRef")?;
+        Self::validate_reference_set(&self.course_names, &self.course_refs, "CourseNameRef")?;
+        Ok(())
+    }
+
+    fn validate_reference_set(
+        keys: &HashMap<String, String>,
+        refs: &[(String, String)],
+        element: &str,
+    ) -> Result<(), WriteError> {
+        for (key, path) in refs {
+            if !keys.contains_key(key) {
+                return Err(WriteError::model(
+                    path.clone(),
+                    format!("{}.Id '{}' has no matching key", element, key),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -320,6 +652,7 @@ fn course_point_type_name(value: &CoursePointType) -> &'static str {
 /// assert!(xml.contains("<TrainingCenterDatabase"));
 /// ```
 pub fn write<W: IoWrite>(db: &TrainingCenterDatabase, output: &mut W) -> Result<(), WriteError> {
+    DocumentIndex::validate(db)?;
     let mut writer = StreamWriter::new(output);
     let path = "TrainingCenterDatabase";
     writer.event(
@@ -657,9 +990,24 @@ fn validate_application(application: &Application, path: &str) -> Result<(), Wri
             "required text must not be empty",
         ));
     }
-    application
-        .validate()
-        .map_err(|error| WriteError::model(path, format!("application validation: {:?}", error)))?;
+
+    // LangID_t and PartNumber_t derive from Token_t, whose whiteSpace
+    // facet is collapse. Validate the normalized lexical value, not the raw
+    // string passed through validator's derive implementation.
+    let lang_id = collapse_xml_token(&application.lang_id);
+    if lang_id.chars().count() != 2 {
+        return Err(WriteError::model(
+            field_path(path, "LangID"),
+            "language id must contain exactly two characters after whitespace collapse",
+        ));
+    }
+    let part_number = collapse_xml_token(&application.part_number);
+    if !XML_PART_NUMBER_PATTERN.is_match(&part_number) {
+        return Err(WriteError::model(
+            field_path(path, "PartNumber"),
+            "part number must fully match XXX-XXXXX-XX after whitespace collapse",
+        ));
+    }
     Ok(())
 }
 
@@ -783,11 +1131,11 @@ fn write_plan<W: IoWrite>(
 }
 
 fn validate_restricted_token(path: &str, value: &str, maximum: usize) -> Result<(), WriteError> {
-    let length = value.chars().count();
+    let length = collapse_xml_token(value).chars().count();
     if length == 0 || length > maximum {
         Err(WriteError::model(
             path,
-            format!("token length must be between 1 and {}", maximum),
+            format!("collapsed token length must be between 1 and {}", maximum),
         ))
     } else {
         Ok(())

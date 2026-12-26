@@ -39,8 +39,8 @@ quick_tcx::write(&db, &mut xml)?;
 
 The writer covers all values representable by the existing public model, including
 TPX/LX extensions and XSD enum spellings. It validates required values, rejects
-non-finite floats, escapes text and attributes, and preserves fractional seconds in
-`dateTime` values.
+non-finite floats, escapes text and attributes, preserves fractional seconds in
+`dateTime` values, and checks XSD key/keyref/unique relationships at document level.
 
 ### `full_model` and round-trip boundary
 

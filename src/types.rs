@@ -2,7 +2,7 @@ use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
 use chrono::DateTime;
-use chrono::{Utc};
+use chrono::Utc;
 use regex::Regex;
 use thiserror::Error;
 use validator::Validate;

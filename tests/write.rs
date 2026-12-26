@@ -465,9 +465,6 @@ fn existing_activity_and_author_fixtures_round_trip() {
 #[test]
 fn full_model_structural_coverage() {
     let xml = write_xml(&full_model());
-    if std::env::var_os("QUICK_TCX_DUMP").is_some() {
-        std::fs::write("/tmp/quick_tcx-full-model.tcx", &xml).unwrap();
-    }
     assert_well_formed(&xml);
 
     // Root and nested section ordering follows the TCX XSD sequences.
@@ -698,7 +695,9 @@ fn attributes_are_escaped_and_empty_activity_is_rejected() {
             courses: None,
         }),
         activity_list: None,
-        workout_list: None,
+        workout_list: Some(WorkoutList {
+            workouts: Some(vec![workout()]),
+        }),
         course_list: None,
         author: None,
     };
@@ -722,4 +721,186 @@ fn attributes_are_escaped_and_empty_activity_is_rejected() {
     assert!(error.path().ends_with("Lap"), "{}", error);
 }
 
-// __APPEND__
+fn assert_model_error(db: &TrainingCenterDatabase, expected_path: &str) {
+    let error = write(db, &mut Vec::new()).unwrap_err();
+    assert!(matches!(&error, WriteError::Model { .. }), "{}", error);
+    assert!(
+        error.path().contains(expected_path),
+        "expected path containing {}, got {}",
+        expected_path,
+        error.path()
+    );
+}
+
+#[test]
+fn xsd_token_constraints_are_checked_after_collapse() {
+    let mut db = full_model();
+    db.workout_list.as_mut().unwrap().workouts.as_mut().unwrap()[0].name = Some("   ".to_string());
+    assert_model_error(&db, "Workout[0].Name");
+
+    let mut db = full_model();
+    let application = match db.author.as_mut().unwrap() {
+        SourceType::Application(application) => application,
+        SourceType::Device(_) => panic!("expected application author"),
+    };
+    application.lang_id = "  ".to_string();
+    assert_model_error(&db, "LangID");
+
+    let mut db = full_model();
+    let application = match db.author.as_mut().unwrap() {
+        SourceType::Application(application) => application,
+        SourceType::Device(_) => panic!("expected application author"),
+    };
+    application.part_number = "junkABC-12345-ZZjunk".to_string();
+    assert_model_error(&db, "PartNumber");
+}
+
+#[test]
+fn collapsed_token_values_are_accepted() {
+    let mut db = full_model();
+    db.workout_list.as_mut().unwrap().workouts.as_mut().unwrap()[0].name =
+        Some("  Workout          ".to_string());
+    let application = match db.author.as_mut().unwrap() {
+        SourceType::Application(application) => application,
+        SourceType::Device(_) => panic!("expected application author"),
+    };
+    application.lang_id = " EN ".to_string();
+    application.part_number = " ABC-12345-ZZ ".to_string();
+    assert_well_formed(&write_xml(&db));
+}
+
+#[test]
+fn xsd_identity_constraints_are_checked() {
+    let mut db = full_model();
+    {
+        let steps = db.workout_list.as_mut().unwrap().workouts.as_mut().unwrap()[0]
+            .steps
+            .as_mut()
+            .unwrap();
+        let first_id = match &steps[0] {
+            StepType::Step(step) => step.step_id.unwrap(),
+            StepType::Repeat(_) => panic!("expected first step"),
+        };
+        match &mut steps[1] {
+            StepType::Step(step) => step.step_id = Some(first_id),
+            StepType::Repeat(_) => panic!("expected second step"),
+        }
+    }
+    assert_model_error(&db, "StepId");
+
+    let mut db = full_model();
+    let first_id = db.activity_list.as_ref().unwrap().activities[0].id;
+    db.activity_list.as_mut().unwrap().activities[1].id = first_id;
+    assert_model_error(&db, "Activity[1].Id");
+
+    let mut db = full_model();
+    let session_id = db.activity_list.as_ref().unwrap().multi_sport_sessions[0].id;
+    db.activity_list
+        .as_mut()
+        .unwrap()
+        .multi_sport_sessions
+        .push(MultiSportSession {
+            id: session_id,
+            sports: None,
+            notes: None,
+        });
+    assert_model_error(&db, "MultiSportSession[1].Id");
+
+    let mut db = full_model();
+    db.workout_list
+        .as_mut()
+        .unwrap()
+        .workouts
+        .as_mut()
+        .unwrap()
+        .push(workout());
+    assert_model_error(&db, "Workout[1].Name");
+
+    let mut db = full_model();
+    let courses = db.course_list.as_mut().unwrap().cources.as_mut().unwrap();
+    let first_name = courses[0].name.clone();
+    courses[1].name = Some("  ".to_string() + &first_name.unwrap() + "  ");
+    assert_model_error(&db, "Course[1].Name");
+}
+
+#[test]
+fn xsd_keyrefs_are_checked() {
+    let mut db = full_model();
+    db.folders
+        .as_mut()
+        .unwrap()
+        .history
+        .as_mut()
+        .unwrap()
+        .running
+        .as_mut()
+        .unwrap()
+        .activity_refs
+        .as_mut()
+        .unwrap()[0] = datetime(999);
+    assert_model_error(&db, "ActivityRef");
+
+    let mut db = full_model();
+    db.folders
+        .as_mut()
+        .unwrap()
+        .history
+        .as_mut()
+        .unwrap()
+        .multi_sport
+        .as_mut()
+        .unwrap()
+        .multisport_activity_refs
+        .as_mut()
+        .unwrap()[0] = datetime(999);
+    assert_model_error(&db, "MultisportActivityRef");
+
+    let mut db = full_model();
+    db.folders
+        .as_mut()
+        .unwrap()
+        .workouts
+        .as_mut()
+        .unwrap()
+        .running
+        .as_mut()
+        .unwrap()
+        .workout_name_refs
+        .as_mut()
+        .unwrap()[0] = "Missing".to_string();
+    assert_model_error(&db, "WorkoutNameRef");
+
+    let mut db = full_model();
+    db.folders
+        .as_mut()
+        .unwrap()
+        .courses
+        .as_mut()
+        .unwrap()
+        .course_folder
+        .as_mut()
+        .unwrap()
+        .course_name_refs
+        .as_mut()
+        .unwrap()[0] = "Missing".to_string();
+    assert_model_error(&db, "CourseNameRef");
+}
+
+#[test]
+fn workout_folder_names_are_unique_per_parent() {
+    let mut db = full_model();
+    db.folders
+        .as_mut()
+        .unwrap()
+        .workouts
+        .as_mut()
+        .unwrap()
+        .running
+        .as_mut()
+        .unwrap()
+        .folders
+        .as_mut()
+        .unwrap()
+        .push(workout_folder("child workout folder"));
+    assert_model_error(&db, "Folder[1].Name");
+}

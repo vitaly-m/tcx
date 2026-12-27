@@ -93,7 +93,7 @@ For the published crate release, consumers use:
 
 ```toml
 [dependencies]
-quick_tcx = "0.2.0"
+quick_tcx = "0.2.1"
 ```
 
 The application dependency update is a separate owner-approved follow-up.

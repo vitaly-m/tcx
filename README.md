@@ -42,6 +42,22 @@ TPX/LX extensions and XSD enum spellings. It validates required values, rejects
 non-finite floats, escapes text and attributes, preserves fractional seconds in
 `dateTime` values, and checks XSD key/keyref/unique relationships at document level.
 
+### Schema-aware lexical values
+
+For `xsd:string` attributes, including folder `Name` attributes, tab, LF, and CR
+are emitted as `&#x9;`, `&#xA;`, and `&#xD;`; XML metacharacters are escaped once.
+The parsed value therefore remains exactly the model value, and document identity
+uses that same value. Text nodes use `&#xD;` for carriage returns so XML line-end
+normalization cannot change them. XML-1.0-forbidden characters return a contextual
+`WriteError::Model` instead of producing invalid XML.
+
+For `Token_t`-derived values, XML Schema `whiteSpace="collapse"` is applied once.
+Validation, key/keyref identity, and emission all use the collapsed value; this
+includes workout/course/step/plan/course-point names, source names, build
+`Time`/`Builder`, `LangID`, `PartNumber`, and name references. Raw Token_t lexical
+whitespace is not preserved, and this normalization is part of the `full_model`
+write-coverage boundary rather than a universal round-trip guarantee.
+
 ### `full_model` and round-trip boundary
 
 `full_model` means **write coverage for every value representable by the public

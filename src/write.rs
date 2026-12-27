@@ -5,11 +5,13 @@
 //! universal full-model round-trip: the existing reader supports only a subset
 //! of the model, and some XSD constructs cannot be represented by that model.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write as IoWrite;
 use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use regex::Regex;
 use thiserror::Error;
@@ -94,6 +96,113 @@ fn collapse_xml_token(value: &str) -> String {
         .join(" ")
 }
 
+/// The two lexical views required by the XSD contract. `emitted` is the
+/// canonical, unescaped value passed to the XML escaper; `identity` is the
+/// value used for XSD key/keyref/unique comparisons.
+#[derive(Clone, Debug)]
+struct LexicalValue {
+    emitted: String,
+    identity: String,
+}
+
+impl LexicalValue {
+    fn string(value: &str, path: &str) -> Result<Self, WriteError> {
+        ensure_xml_characters(path, value)?;
+        let emitted = value.to_string();
+        Ok(Self {
+            identity: emitted.clone(),
+            emitted,
+        })
+    }
+
+    fn token(value: &str, path: &str) -> Result<Self, WriteError> {
+        ensure_xml_characters(path, value)?;
+        let identity = collapse_xml_token(value);
+        Ok(Self {
+            emitted: identity.clone(),
+            identity,
+        })
+    }
+}
+
+fn is_xml_character(character: char) -> bool {
+    matches!(
+        character,
+        '\t' | '\n'
+            | '\r'
+            | ' '..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+fn xml_character_error(path: &str, character: char) -> WriteError {
+    WriteError::model(
+        path,
+        format!(
+            "character U+{:04X} is forbidden by XML 1.0",
+            character as u32
+        ),
+    )
+}
+
+fn ensure_xml_characters(path: &str, value: &str) -> Result<(), WriteError> {
+    for character in value.chars() {
+        if !is_xml_character(character) {
+            return Err(xml_character_error(path, character));
+        }
+    }
+    Ok(())
+}
+
+/// Escape once into final XML bytes. Attribute whitespace is encoded as
+/// character references so XML attribute normalization cannot change it;
+/// text nodes encode CR to prevent XML line-end normalization.
+fn escape_xml_value<'a>(
+    path: &str,
+    value: &'a str,
+    attribute: bool,
+) -> Result<Cow<'a, str>, WriteError> {
+    let mut escaped: Option<String> = None;
+    let mut last = 0;
+    for (index, character) in value.char_indices() {
+        if !is_xml_character(character) {
+            return Err(xml_character_error(path, character));
+        }
+        let replacement = match character {
+            '&' => Some("&amp;"),
+            '<' => Some("&lt;"),
+            '>' => Some("&gt;"),
+            '"' => Some("&quot;"),
+            '\'' => Some("&apos;"),
+            '\t' if attribute => Some("&#x9;"),
+            '\n' if attribute => Some("&#xA;"),
+            '\r' => Some("&#xD;"),
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            let output = escaped.get_or_insert_with(|| String::with_capacity(value.len()));
+            output.push_str(&value[last..index]);
+            output.push_str(replacement);
+            last = index + character.len_utf8();
+        }
+    }
+    if let Some(mut output) = escaped {
+        output.push_str(&value[last..]);
+        Ok(Cow::Owned(output))
+    } else {
+        Ok(Cow::Borrowed(value))
+    }
+}
+
+fn escape_xml_attribute<'a>(path: &str, value: &'a str) -> Result<Cow<'a, str>, WriteError> {
+    escape_xml_value(path, value, true)
+}
+
+fn escape_xml_text<'a>(path: &str, value: &'a str) -> Result<Cow<'a, str>, WriteError> {
+    escape_xml_value(path, value, false)
+}
+
 fn insert_unique(
     keys: &mut HashMap<String, String>,
     key: String,
@@ -166,11 +275,12 @@ impl DocumentIndex {
                 for (index, workout) in workouts.iter().enumerate() {
                     let workout_path = indexed_path(&field_path(&path, "Workout"), index);
                     if let Some(name) = &workout.name {
-                        validate_restricted_token(&field_path(&workout_path, "Name"), name, 15)?;
+                        let name_path = field_path(&workout_path, "Name");
+                        let name = validate_restricted_token(&name_path, name, 15)?;
                         insert_unique(
                             &mut self.workout_names,
-                            collapse_xml_token(name),
-                            field_path(&workout_path, "Name"),
+                            name.identity,
+                            name_path,
                             "workout name",
                         )?;
                     }
@@ -191,11 +301,12 @@ impl DocumentIndex {
                 for (index, course) in courses.iter().enumerate() {
                     if let Some(name) = &course.name {
                         let course_path = indexed_path(&field_path(&path, "Course"), index);
-                        validate_restricted_token(&field_path(&course_path, "Name"), name, 15)?;
+                        let name_path = field_path(&course_path, "Name");
+                        let name = validate_restricted_token(&name_path, name, 15)?;
                         insert_unique(
                             &mut self.course_names,
-                            collapse_xml_token(name),
-                            field_path(&course_path, "Name"),
+                            name.identity,
+                            name_path,
                             "course name",
                         )?;
                     }
@@ -239,6 +350,9 @@ impl DocumentIndex {
         folder: &HistoryFolder,
         path: &str,
     ) -> Result<(), WriteError> {
+        if let Some(name) = &folder.name {
+            LexicalValue::string(name, &field_path(path, "Name"))?;
+        }
         if let Some(children) = &folder.folders {
             for (index, child) in children.iter().enumerate() {
                 let child_path = indexed_path(&field_path(path, "Folder"), index);
@@ -260,6 +374,9 @@ impl DocumentIndex {
         folder: &MultiSportFolder,
         path: &str,
     ) -> Result<(), WriteError> {
+        if let Some(name) = &folder.name {
+            LexicalValue::string(name, &field_path(path, "Name"))?;
+        }
         if let Some(children) = &folder.folders {
             for (index, child) in children.iter().enumerate() {
                 let child_path = indexed_path(&field_path(path, "Folder"), index);
@@ -298,6 +415,9 @@ impl DocumentIndex {
         folder: &WorkoutFolder,
         path: &str,
     ) -> Result<(), WriteError> {
+        if let Some(name) = &folder.name {
+            LexicalValue::string(name, &field_path(path, "Name"))?;
+        }
         // WorkoutFolder_t declares SubFolderNamesMustBeUnique for direct
         // child Folder elements at every nesting level.
         let mut child_names = HashMap::new();
@@ -305,10 +425,12 @@ impl DocumentIndex {
             for (index, child) in children.iter().enumerate() {
                 let child_path = indexed_path(&field_path(path, "Folder"), index);
                 if let Some(name) = &child.name {
+                    let name_path = field_path(&child_path, "Name");
+                    let name = LexicalValue::string(name, &name_path)?;
                     insert_unique(
                         &mut child_names,
-                        name.clone(),
-                        field_path(&child_path, "Name"),
+                        name.identity,
+                        name_path,
                         "workout folder name",
                     )?;
                 }
@@ -318,9 +440,9 @@ impl DocumentIndex {
         if let Some(refs) = &folder.workout_name_refs {
             for (index, id) in refs.iter().enumerate() {
                 let ref_path = indexed_path(&field_path(path, "WorkoutNameRef"), index);
-                validate_restricted_token(&field_path(&ref_path, "Id"), id, 15)?;
-                self.workout_refs
-                    .push((collapse_xml_token(id), field_path(&ref_path, "Id")));
+                let id_path = field_path(&ref_path, "Id");
+                let id = validate_restricted_token(&id_path, id, 15)?;
+                self.workout_refs.push((id.identity, id_path));
             }
         }
         Ok(())
@@ -338,6 +460,9 @@ impl DocumentIndex {
         folder: &CourseFolder,
         path: &str,
     ) -> Result<(), WriteError> {
+        if let Some(name) = &folder.name {
+            LexicalValue::string(name, &field_path(path, "Name"))?;
+        }
         if let Some(children) = &folder.folders {
             for (index, child) in children.iter().enumerate() {
                 let child_path = indexed_path(&field_path(path, "Folder"), index);
@@ -347,9 +472,9 @@ impl DocumentIndex {
         if let Some(refs) = &folder.course_name_refs {
             for (index, id) in refs.iter().enumerate() {
                 let ref_path = indexed_path(&field_path(path, "CourseNameRef"), index);
-                validate_restricted_token(&field_path(&ref_path, "Id"), id, 15)?;
-                self.course_refs
-                    .push((collapse_xml_token(id), field_path(&ref_path, "Id")));
+                let id_path = field_path(&ref_path, "Id");
+                let id = validate_restricted_token(&id_path, id, 15)?;
+                self.course_refs.push((id.identity, id_path));
             }
         }
         Ok(())
@@ -439,9 +564,10 @@ impl<'a, W: IoWrite> StreamWriter<'a, W> {
     ) -> Result<(), WriteError> {
         let mut start = BytesStart::new(name);
         for (key, value) in attrs {
-            // quick-xml escapes string attribute values, including quotes and
-            // ampersands, when constructing the Attribute value.
-            start.push_attribute((*key, *value));
+            let escaped = escape_xml_attribute(&field_path(path, key), value)?;
+            // Raw Attribute bytes prevent quick-xml from escaping the character
+            // references produced above a second time.
+            start.push_attribute(Attribute::from(((*key).as_bytes(), escaped.as_bytes())));
         }
         self.event(Event::Start(start), path)
     }
@@ -461,13 +587,13 @@ impl<'a, W: IoWrite> StreamWriter<'a, W> {
     }
 
     fn text(&mut self, path: &str, value: &str) -> Result<(), WriteError> {
-        // BytesText::new performs XML text escaping and leaves Unicode intact.
-        self.event(Event::Text(BytesText::new(value)), path)
+        let escaped = escape_xml_text(path, value)?;
+        self.event(Event::Text(BytesText::from_escaped(escaped)), path)
     }
 
     fn element(&mut self, path: &str, name: &str, value: &str) -> Result<(), WriteError> {
         self.start(name, path)?;
-        self.text(path, value)?;
+        self.text(&field_path(path, name), value)?;
         self.end(name, path)
     }
 
@@ -636,6 +762,10 @@ fn course_point_type_name(value: &CoursePointType) -> &'static str {
 /// need to construct an in-memory XML `String`. The writer covers all values
 /// representable by the public model, including TPX/LX extensions, but
 /// `full_model` is write coverage rather than a universal round-trip guarantee.
+/// `xsd:string` attributes preserve tab/LF/CR through numeric character references,
+/// and text nodes preserve CR through `&#xD;`. Token_t-derived values are collapsed
+/// once for validation, identity, and emission; their raw lexical whitespace is not
+/// preserved. XML-1.0-forbidden characters produce a contextual model error.
 /// See the crate README for the supported reader subset and model limitations.
 ///
 /// ```
@@ -971,19 +1101,29 @@ fn write_source<W: IoWrite>(
 ) -> Result<(), WriteError> {
     match source {
         SourceType::Application(application) => {
-            validate_application(application, path)?;
+            let lexical = validate_application(application, path)?;
             writer.start_attrs(element, &[("xsi:type", "Application_t")], path)?;
-            write_application(writer, application, path)?;
+            write_application(writer, application, path, &lexical)?;
         }
         SourceType::Device(device) => {
+            let name = LexicalValue::token(&device.name, &field_path(path, "Name"))?;
             writer.start_attrs(element, &[("xsi:type", "Device_t")], path)?;
-            write_device(writer, device, path)?;
+            write_device(writer, device, path, &name)?;
         }
     }
     writer.end(element, path)
 }
 
-fn validate_application(application: &Application, path: &str) -> Result<(), WriteError> {
+struct ApplicationLexical {
+    name: LexicalValue,
+    lang_id: LexicalValue,
+    part_number: LexicalValue,
+}
+
+fn validate_application(
+    application: &Application,
+    path: &str,
+) -> Result<ApplicationLexical, WriteError> {
     if application.name.is_empty() {
         return Err(WriteError::model(
             field_path(path, "Name"),
@@ -991,35 +1131,42 @@ fn validate_application(application: &Application, path: &str) -> Result<(), Wri
         ));
     }
 
-    // LangID_t and PartNumber_t derive from Token_t, whose whiteSpace
-    // facet is collapse. Validate the normalized lexical value, not the raw
-    // string passed through validator's derive implementation.
-    let lang_id = collapse_xml_token(&application.lang_id);
-    if lang_id.chars().count() != 2 {
+    // AbstractSource_t.Name, LangID_t, and PartNumber_t derive from Token_t,
+    // whose whiteSpace facet is collapse. Validate the normalized lexical
+    // value, not the raw string passed through validator's derive implementation.
+    let name = LexicalValue::token(&application.name, &field_path(path, "Name"))?;
+    let lang_id = LexicalValue::token(&application.lang_id, &field_path(path, "LangID"))?;
+    if lang_id.identity.chars().count() != 2 {
         return Err(WriteError::model(
             field_path(path, "LangID"),
             "language id must contain exactly two characters after whitespace collapse",
         ));
     }
-    let part_number = collapse_xml_token(&application.part_number);
-    if !XML_PART_NUMBER_PATTERN.is_match(&part_number) {
+    let part_number =
+        LexicalValue::token(&application.part_number, &field_path(path, "PartNumber"))?;
+    if !XML_PART_NUMBER_PATTERN.is_match(&part_number.identity) {
         return Err(WriteError::model(
             field_path(path, "PartNumber"),
             "part number must fully match XXX-XXXXX-XX after whitespace collapse",
         ));
     }
-    Ok(())
+    Ok(ApplicationLexical {
+        name,
+        lang_id,
+        part_number,
+    })
 }
 
 fn write_application<W: IoWrite>(
     writer: &mut StreamWriter<W>,
     application: &Application,
     path: &str,
+    lexical: &ApplicationLexical,
 ) -> Result<(), WriteError> {
-    writer.required_string(path, "Name", &application.name)?;
+    writer.required_string(path, "Name", &lexical.name.emitted)?;
     write_build(writer, &application.build, &field_path(path, "Build"))?;
-    writer.required_string(path, "LangID", &application.lang_id)?;
-    writer.required_string(path, "PartNumber", &application.part_number)?;
+    writer.required_string(path, "LangID", &lexical.lang_id.emitted)?;
+    writer.required_string(path, "PartNumber", &lexical.part_number.emitted)?;
     Ok(())
 }
 
@@ -1027,8 +1174,9 @@ fn write_device<W: IoWrite>(
     writer: &mut StreamWriter<W>,
     device: &Device,
     path: &str,
+    name: &LexicalValue,
 ) -> Result<(), WriteError> {
-    writer.required_string(path, "Name", &device.name)?;
+    writer.required_string(path, "Name", &name.emitted)?;
     writer.element(path, "UnitId", &device.unit_id.to_string())?;
     writer.element(path, "ProductID", &device.product_id.to_string())?;
     write_version(writer, &device.version, &field_path(path, "Version"))
@@ -1044,8 +1192,14 @@ fn write_build<W: IoWrite>(
     if let Some(build_type) = &build.build_type {
         writer.element(path, "Type", build_type_name(build_type))?;
     }
-    writer.optional_string(path, "Time", &build.time)?;
-    writer.optional_string(path, "Builder", &build.builder)?;
+    if let Some(time) = &build.time {
+        let time = LexicalValue::token(time, &field_path(path, "Time"))?;
+        writer.element(path, "Time", &time.emitted)?;
+    }
+    if let Some(builder) = &build.builder {
+        let builder = LexicalValue::token(builder, &field_path(path, "Builder"))?;
+        writer.element(path, "Builder", &builder.emitted)?;
+    }
     writer.end("Build", path)
 }
 
@@ -1108,9 +1262,14 @@ fn write_plan<W: IoWrite>(
     plan: &Plan,
     path: &str,
 ) -> Result<(), WriteError> {
-    if let Some(name) = &plan.name {
-        validate_restricted_token(&field_path(path, "Name"), name, 15)?;
-    }
+    let name = match &plan.name {
+        Some(name) => Some(validate_restricted_token(
+            &field_path(path, "Name"),
+            name,
+            15,
+        )?),
+        None => None,
+    };
     writer.start_attrs(
         "Plan",
         &[
@@ -1126,19 +1285,26 @@ fn write_plan<W: IoWrite>(
         ],
         path,
     )?;
-    writer.optional_string(path, "Name", &plan.name)?;
+    if let Some(name) = &name {
+        writer.element(path, "Name", &name.emitted)?;
+    }
     writer.end("Plan", path)
 }
 
-fn validate_restricted_token(path: &str, value: &str, maximum: usize) -> Result<(), WriteError> {
-    let length = collapse_xml_token(value).chars().count();
+fn validate_restricted_token(
+    path: &str,
+    value: &str,
+    maximum: usize,
+) -> Result<LexicalValue, WriteError> {
+    let value = LexicalValue::token(value, path)?;
+    let length = value.identity.chars().count();
     if length == 0 || length > maximum {
         Err(WriteError::model(
             path,
             format!("collapsed token length must be between 1 and {}", maximum),
         ))
     } else {
-        Ok(())
+        Ok(value)
     }
 }
 
@@ -1166,7 +1332,7 @@ fn write_workout<W: IoWrite>(
     path: &str,
 ) -> Result<(), WriteError> {
     let name = required(&workout.name, &field_path(path, "Name"))?;
-    validate_restricted_token(&field_path(path, "Name"), name, 15)?;
+    let name = validate_restricted_token(&field_path(path, "Name"), name, 15)?;
     let sport = required(&workout.sport, &field_path(path, "Sport"))?;
     let steps = required(&workout.steps, &field_path(path, "Step"))?;
     if steps.is_empty() {
@@ -1176,7 +1342,7 @@ fn write_workout<W: IoWrite>(
         ));
     }
     writer.start_attrs("Workout", &[("Sport", sport_name(sport))], path)?;
-    writer.element(path, "Name", name)?;
+    writer.element(path, "Name", &name.emitted)?;
     for (index, step) in steps.iter().enumerate() {
         write_step_type(
             writer,
@@ -1236,8 +1402,8 @@ fn write_step_contents<W: IoWrite>(
 ) -> Result<(), WriteError> {
     write_step_id(writer, &step.step_id, path)?;
     if let Some(name) = &step.name {
-        validate_restricted_token(&field_path(path, "Name"), name, 15)?;
-        writer.element(path, "Name", name)?;
+        let name = validate_restricted_token(&field_path(path, "Name"), name, 15)?;
+        writer.element(path, "Name", &name.emitted)?;
     }
     let duration = required(&step.duration, &field_path(path, "Duration"))?;
     write_duration(writer, duration, &field_path(path, "Duration"))?;
@@ -1428,9 +1594,9 @@ fn write_course<W: IoWrite>(
     path: &str,
 ) -> Result<(), WriteError> {
     let name = required(&course.name, &field_path(path, "Name"))?;
-    validate_restricted_token(&field_path(path, "Name"), name, 15)?;
+    let name = validate_restricted_token(&field_path(path, "Name"), name, 15)?;
     writer.start("Course", path)?;
-    writer.element(path, "Name", name)?;
+    writer.element(path, "Name", &name.emitted)?;
     if let Some(laps) = &course.laps {
         for (index, lap) in laps.iter().enumerate() {
             write_course_lap(writer, lap, &indexed_path(&field_path(path, "Lap"), index))?;
@@ -1504,12 +1670,12 @@ fn write_course_point<W: IoWrite>(
     path: &str,
 ) -> Result<(), WriteError> {
     let name = required(&point.name, &field_path(path, "Name"))?;
-    validate_restricted_token(&field_path(path, "Name"), name, 10)?;
+    let name = validate_restricted_token(&field_path(path, "Name"), name, 10)?;
     let time = required(&point.time, &field_path(path, "Time"))?;
     let position = required(&point.position, &field_path(path, "Position"))?;
     let point_type = required(&point.point_type, &field_path(path, "PointType"))?;
     writer.start("CoursePoint", path)?;
-    writer.element(path, "Name", name)?;
+    writer.element(path, "Name", &name.emitted)?;
     writer.element(path, "Time", &format_datetime(time))?;
     write_position(writer, position, "Position", &field_path(path, "Position"))?;
     writer.optional_float(path, "AltitudeMeters", &point.altitude_meters)?;
@@ -1565,7 +1731,8 @@ fn write_history_folder<W: IoWrite>(
     path: &str,
 ) -> Result<(), WriteError> {
     let name = required(&folder.name, &field_path(path, "Name"))?;
-    writer.start_attrs(element, &[("Name", name)], path)?;
+    let name = LexicalValue::string(name, &field_path(path, "Name"))?;
+    writer.start_attrs(element, &[("Name", &name.emitted)], path)?;
     if let Some(folders) = &folder.folders {
         for (index, child) in folders.iter().enumerate() {
             write_history_folder(
@@ -1604,7 +1771,8 @@ fn write_multi_sport_folder<W: IoWrite>(
     path: &str,
 ) -> Result<(), WriteError> {
     let name = required(&folder.name, &field_path(path, "Name"))?;
-    writer.start_attrs(element, &[("Name", name)], path)?;
+    let name = LexicalValue::string(name, &field_path(path, "Name"))?;
+    writer.start_attrs(element, &[("Name", &name.emitted)], path)?;
     if let Some(folders) = &folder.folders {
         for (index, child) in folders.iter().enumerate() {
             write_multi_sport_folder(
@@ -1669,7 +1837,8 @@ fn write_workout_folder<W: IoWrite>(
     path: &str,
 ) -> Result<(), WriteError> {
     let name = required(&folder.name, &field_path(path, "Name"))?;
-    writer.start_attrs(element, &[("Name", name)], path)?;
+    let name = LexicalValue::string(name, &field_path(path, "Name"))?;
+    writer.start_attrs(element, &[("Name", &name.emitted)], path)?;
     if let Some(folders) = &folder.folders {
         for (index, child) in folders.iter().enumerate() {
             write_workout_folder(
@@ -1683,9 +1852,9 @@ fn write_workout_folder<W: IoWrite>(
     if let Some(refs) = &folder.workout_name_refs {
         for (index, id) in refs.iter().enumerate() {
             let ref_path = indexed_path(&field_path(path, "WorkoutNameRef"), index);
-            validate_restricted_token(&field_path(&ref_path, "Id"), id, 15)?;
+            let id = validate_restricted_token(&field_path(&ref_path, "Id"), id, 15)?;
             writer.start("WorkoutNameRef", &ref_path)?;
-            writer.element(&ref_path, "Id", id)?;
+            writer.element(&ref_path, "Id", &id.emitted)?;
             writer.end("WorkoutNameRef", &ref_path)?;
         }
     }
@@ -1715,7 +1884,8 @@ fn write_course_folder<W: IoWrite>(
     path: &str,
 ) -> Result<(), WriteError> {
     let name = required(&folder.name, &field_path(path, "Name"))?;
-    writer.start_attrs(element, &[("Name", name)], path)?;
+    let name = LexicalValue::string(name, &field_path(path, "Name"))?;
+    writer.start_attrs(element, &[("Name", &name.emitted)], path)?;
     if let Some(folders) = &folder.folders {
         for (index, child) in folders.iter().enumerate() {
             write_course_folder(
@@ -1729,9 +1899,9 @@ fn write_course_folder<W: IoWrite>(
     if let Some(refs) = &folder.course_name_refs {
         for (index, id) in refs.iter().enumerate() {
             let ref_path = indexed_path(&field_path(path, "CourseNameRef"), index);
-            validate_restricted_token(&field_path(&ref_path, "Id"), id, 15)?;
+            let id = validate_restricted_token(&field_path(&ref_path, "Id"), id, 15)?;
             writer.start("CourseNameRef", &ref_path)?;
-            writer.element(&ref_path, "Id", id)?;
+            writer.element(&ref_path, "Id", &id.emitted)?;
             writer.end("CourseNameRef", &ref_path)?;
         }
     }

@@ -431,6 +431,56 @@ fn assert_well_formed(xml: &str) {
     }
 }
 
+fn name_attributes(xml: &str) -> Vec<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut buffer = Vec::new();
+    let mut values = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(start)) => {
+                for attribute in start.attributes() {
+                    let attribute = attribute.unwrap();
+                    if attribute.key.as_ref() == b"Name" {
+                        values.push(attribute.unescape_value().unwrap().into_owned());
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => panic!("invalid XML: {}", error),
+        }
+        buffer.clear();
+    }
+    values
+}
+
+fn text_values(xml: &str, element: &str) -> Vec<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut buffer = Vec::new();
+    let mut stack = Vec::new();
+    let mut values = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(start)) => {
+                stack.push(String::from_utf8(start.name().as_ref().to_vec()).unwrap());
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(text)) => {
+                if stack.last().map(String::as_str) == Some(element) {
+                    values.push(text.unescape().unwrap().into_owned());
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => panic!("invalid XML: {}", error),
+        }
+        buffer.clear();
+    }
+    values
+}
+
 #[test]
 fn empty_database_is_a_complete_namespaced_document() {
     let db = TrainingCenterDatabase {
@@ -903,4 +953,288 @@ fn workout_folder_names_are_unique_per_parent() {
         .unwrap()
         .push(workout_folder("child workout folder"));
     assert_model_error(&db, "Folder[1].Name");
+}
+
+#[test]
+fn folder_attributes_preserve_whitespace_and_escape_once() {
+    let special = "A\tB\nC\rD & < > \" ' привет";
+    let expected = "A&#x9;B&#xA;C&#xD;D &amp; &lt; &gt; &quot; &apos; привет";
+    for kind in 0..4 {
+        let mut db = full_model();
+        let folders = db.folders.as_mut().unwrap();
+        match kind {
+            0 => {
+                folders
+                    .history
+                    .as_mut()
+                    .unwrap()
+                    .running
+                    .as_mut()
+                    .unwrap()
+                    .name = Some(special.to_string());
+            }
+            1 => {
+                folders
+                    .history
+                    .as_mut()
+                    .unwrap()
+                    .multi_sport
+                    .as_mut()
+                    .unwrap()
+                    .name = Some(special.to_string());
+            }
+            2 => {
+                folders
+                    .workouts
+                    .as_mut()
+                    .unwrap()
+                    .running
+                    .as_mut()
+                    .unwrap()
+                    .name = Some(special.to_string());
+            }
+            3 => {
+                folders
+                    .courses
+                    .as_mut()
+                    .unwrap()
+                    .course_folder
+                    .as_mut()
+                    .unwrap()
+                    .name = Some(special.to_string());
+            }
+            _ => unreachable!(),
+        }
+        let xml = write_xml(&db);
+        assert!(
+            xml.contains(&format!("Name=\"{}\"", expected)),
+            "folder kind {} did not use single-pass whitespace escapes: {}",
+            kind,
+            xml
+        );
+        assert!(!xml.contains("&amp;#x"), "double escaping in {}", xml);
+        assert!(
+            name_attributes(&xml)
+                .iter()
+                .any(|value| value.as_str() == special),
+            "parsed folder value changed for kind {}",
+            kind
+        );
+        assert_well_formed(&xml);
+    }
+}
+
+#[test]
+fn text_nodes_preserve_line_endings_and_reject_invalid_xml_characters() {
+    let special = "first\rsecond\nthird\t&<>\"'";
+    let mut db = full_model();
+    db.activity_list.as_mut().unwrap().activities[0].notes = Some(special.to_string());
+    let xml = write_xml(&db);
+    assert!(xml.contains("first&#xD;second\nthird\t&amp;&lt;&gt;&quot;&apos;"));
+    assert!(text_values(&xml, "Notes")
+        .iter()
+        .any(|value| value.as_str() == special));
+
+    for invalid in [
+        '\u{0}', '\u{1}', '\u{B}', '\u{C}', '\u{1F}', '\u{FFFE}', '\u{FFFF}',
+    ] {
+        let mut db = full_model();
+        db.activity_list.as_mut().unwrap().activities[0].notes =
+            Some(format!("bad{}value", invalid));
+        let error = write(&db, &mut Vec::new()).unwrap_err();
+        assert!(matches!(error, WriteError::Model { .. }), "{}", error);
+        assert!(error.path().contains("Activity[0].Notes"), "{}", error);
+        assert!(error.to_string().contains("XML 1.0"), "{}", error);
+    }
+
+    let mut db = full_model();
+    db.folders
+        .as_mut()
+        .unwrap()
+        .workouts
+        .as_mut()
+        .unwrap()
+        .running
+        .as_mut()
+        .unwrap()
+        .name = Some("bad\u{1}value".to_string());
+    assert_model_error(&db, "Running.Name");
+}
+
+#[test]
+fn option_a_identity_distinguishes_preserved_attributes_and_token_duplicates() {
+    let bare = |name: &str| WorkoutFolder {
+        folders: None,
+        workout_name_refs: None,
+        name: Some(name.to_string()),
+    };
+    let mut db = full_model();
+    db.folders
+        .as_mut()
+        .unwrap()
+        .workouts
+        .as_mut()
+        .unwrap()
+        .running
+        .as_mut()
+        .unwrap()
+        .folders = Some(vec![bare("A\tB"), bare("A B")]);
+    let xml = write_xml(&db);
+    assert!(xml.contains("Name=\"A&#x9;B\""));
+    assert!(xml.contains("Name=\"A B\""));
+    let values = name_attributes(&xml);
+    assert!(values.iter().any(|value| value.as_str() == "A\tB"));
+    assert!(values.iter().any(|value| value.as_str() == "A B"));
+
+    let mut db = full_model();
+    db.folders
+        .as_mut()
+        .unwrap()
+        .workouts
+        .as_mut()
+        .unwrap()
+        .running
+        .as_mut()
+        .unwrap()
+        .folders = Some(vec![bare("A B"), bare("A B")]);
+    assert_model_error(&db, "Folder[1].Name");
+
+    // Equal names in independent parents or sport scopes remain valid.
+    let mut db = full_model();
+    let workouts = db.folders.as_mut().unwrap().workouts.as_mut().unwrap();
+    workouts.running.as_mut().unwrap().folders = Some(vec![bare("same")]);
+    workouts.biking.as_mut().unwrap().folders = Some(vec![bare("same")]);
+    write_xml(&db);
+
+    let mut db = full_model();
+    let workouts = db.workout_list.as_mut().unwrap().workouts.as_mut().unwrap();
+    let mut second = workout();
+    second.name = Some("  Workout  ".to_string());
+    workouts.push(second);
+    assert_model_error(&db, "Workout[1].Name");
+}
+
+#[test]
+fn token_values_and_references_are_emitted_canonically() {
+    let mut db = full_model();
+    {
+        let workouts = db.workout_list.as_mut().unwrap().workouts.as_mut().unwrap();
+        workouts[0].name = Some("  Workout  ".to_string());
+        if let StepType::Step(step) = &mut workouts[0].steps.as_mut().unwrap()[0] {
+            step.name = Some("  Step  ".to_string());
+        } else {
+            panic!("expected first step");
+        }
+    }
+    {
+        let running = db
+            .folders
+            .as_mut()
+            .unwrap()
+            .workouts
+            .as_mut()
+            .unwrap()
+            .running
+            .as_mut()
+            .unwrap();
+        for id in running.workout_name_refs.as_mut().unwrap() {
+            *id = " Workout ".to_string();
+        }
+        for child in running.folders.as_mut().unwrap() {
+            for id in child.workout_name_refs.as_mut().unwrap() {
+                *id = " Workout ".to_string();
+            }
+        }
+    }
+    {
+        let courses = db.course_list.as_mut().unwrap().cources.as_mut().unwrap();
+        courses[0].name = Some("  C0  ".to_string());
+        courses[0].course_point.as_mut().unwrap().name = Some("  Point  ".to_string());
+        let folder = db
+            .folders
+            .as_mut()
+            .unwrap()
+            .courses
+            .as_mut()
+            .unwrap()
+            .course_folder
+            .as_mut()
+            .unwrap();
+        for id in folder.course_name_refs.as_mut().unwrap() {
+            *id = " C0 ".to_string();
+        }
+        for child in folder.folders.as_mut().unwrap() {
+            for id in child.course_name_refs.as_mut().unwrap() {
+                *id = " C0 ".to_string();
+            }
+        }
+    }
+    db.activity_list.as_mut().unwrap().activities[0]
+        .training
+        .as_mut()
+        .unwrap()
+        .plan
+        .as_mut()
+        .unwrap()
+        .name = Some("  Plan  ".to_string());
+    if let Some(SourceType::Device(device)) = db.activity_list.as_mut().unwrap().activities[0]
+        .creator
+        .as_mut()
+    {
+        device.name = "  Device   one  ".to_string();
+    }
+    match db.author.as_mut().unwrap() {
+        SourceType::Application(application) => {
+            application.name = "  Unicode   Application  ".to_string();
+            application.build.time = Some("  build   time  ".to_string());
+            application.build.builder = Some("  builder  ".to_string());
+            application.lang_id = " EN ".to_string();
+            application.part_number = " ABC-12345-ZZ ".to_string();
+        }
+        SourceType::Device(_) => panic!("expected application author"),
+    }
+
+    let xml = write_xml(&db);
+    for expected in [
+        "<Name>Workout</Name>",
+        "<Name>Step</Name>",
+        "<Name>Plan</Name>",
+        "<Name>C0</Name>",
+        "<Name>Point</Name>",
+        "<Name>Unicode Application</Name>",
+        "<Name>Device one</Name>",
+        "<Time>build time</Time>",
+        "<Builder>builder</Builder>",
+        "<Id>Workout</Id>",
+        "<Id>C0</Id>",
+        "<LangID>EN</LangID>",
+        "<PartNumber>ABC-12345-ZZ</PartNumber>",
+    ] {
+        assert!(
+            xml.contains(expected),
+            "missing canonical value {}",
+            expected
+        );
+    }
+    for forbidden in [
+        "<Name>  Workout",
+        "<Name>  Step",
+        "<Name>  Plan",
+        "<Name>  C0",
+        "<Name>  Point",
+        "<Name>  Unicode",
+        "<Name>  Device",
+        "<Time>  build",
+        "<Builder>  builder",
+        "<Id> Workout",
+        "<Id> C0",
+        "<LangID> EN",
+        "<PartNumber> ABC",
+    ] {
+        assert!(
+            !xml.contains(forbidden),
+            "non-canonical value {}",
+            forbidden
+        );
+    }
 }

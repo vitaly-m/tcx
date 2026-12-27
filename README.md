@@ -49,7 +49,9 @@ are emitted as `&#x9;`, `&#xA;`, and `&#xD;`; XML metacharacters are escaped onc
 The parsed value therefore remains exactly the model value, and document identity
 uses that same value. Text nodes use `&#xD;` for carriage returns so XML line-end
 normalization cannot change them. XML-1.0-forbidden characters return a contextual
-`WriteError::Model` instead of producing invalid XML.
+`WriteError::Model` instead of producing invalid XML. XSD `date`/`dateTime`
+values reject year `0000` with a field-path error; expanded positive years are
+emitted without a leading `+`, and negative years use the XSD lexical form.
 
 For `Token_t`-derived values, XML Schema `whiteSpace="collapse"` is applied once.
 Validation, key/keyref identity, and emission all use the collapsed value; this

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::Write as IoWrite;
 use std::sync::Arc;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use regex::Regex;
@@ -252,7 +252,7 @@ impl DocumentIndex {
                 let activity_path = indexed_path(&field_path(&path, "Activity"), index);
                 insert_unique(
                     &mut self.activity_ids,
-                    format_datetime(&activity.id),
+                    format_datetime(&activity.id, &field_path(&activity_path, "Id"))?,
                     field_path(&activity_path, "Id"),
                     "activity ID",
                 )?;
@@ -262,7 +262,7 @@ impl DocumentIndex {
                     let session_path = indexed_path(&field_path(&path, "MultiSportSession"), index);
                     insert_unique(
                         &mut self.multi_sport_ids,
-                        format_datetime(id),
+                        format_datetime(id, &field_path(&session_path, "Id"))?,
                         field_path(&session_path, "Id"),
                         "multi-sport session ID",
                     )?;
@@ -362,8 +362,10 @@ impl DocumentIndex {
         if let Some(refs) = &folder.activity_refs {
             for (index, id) in refs.iter().enumerate() {
                 let ref_path = indexed_path(&field_path(path, "ActivityRef"), index);
-                self.activity_refs
-                    .push((format_datetime(id), field_path(&ref_path, "Id")));
+                self.activity_refs.push((
+                    format_datetime(id, &field_path(&ref_path, "Id"))?,
+                    field_path(&ref_path, "Id"),
+                ));
             }
         }
         Ok(())
@@ -386,8 +388,10 @@ impl DocumentIndex {
         if let Some(refs) = &folder.multisport_activity_refs {
             for (index, id) in refs.iter().enumerate() {
                 let ref_path = indexed_path(&field_path(path, "MultisportActivityRef"), index);
-                self.multi_sport_refs
-                    .push((format_datetime(id), field_path(&ref_path, "Id")));
+                self.multi_sport_refs.push((
+                    format_datetime(id, &field_path(&ref_path, "Id"))?,
+                    field_path(&ref_path, "Id"),
+                ));
             }
         }
         Ok(())
@@ -662,15 +666,49 @@ fn ensure_finite(path: &str, value: f64) -> Result<(), WriteError> {
     }
 }
 
-fn format_datetime(value: &DateTime<Utc>) -> String {
-    // AutoSi retains milliseconds/microseconds/nanoseconds when present and
-    // uses Z for the UTC offset.
-    value.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+fn xsd_year(value: &DateTime<Utc>, path: &str) -> Result<String, WriteError> {
+    let year = value.year();
+    if year == 0 {
+        return Err(WriteError::model(
+            path,
+            "XSD date/dateTime does not allow year 0000",
+        ));
+    }
+    if year < 0 {
+        // XSD permits negative years, with at least four digits after the sign.
+        Ok(format!("-{:04}", year.unsigned_abs()))
+    } else if year <= 9_999 {
+        Ok(format!("{:04}", year))
+    } else {
+        // RFC3339 adds '+', but XSD's expanded-year lexical form does not.
+        Ok(year.to_string())
+    }
 }
 
-fn format_date(value: &DateTime<Utc>) -> String {
+fn replace_xsd_year(formatted: &str, year: &str, path: &str) -> Result<String, WriteError> {
+    let sign_len = usize::from(matches!(
+        formatted.as_bytes().first(),
+        Some(b'+') | Some(b'-')
+    ));
+    let separator = formatted[sign_len..]
+        .find('-')
+        .map(|index| sign_len + index)
+        .ok_or_else(|| WriteError::model(path, "could not locate the XSD year boundary"))?;
+    Ok(format!("{}{}", year, &formatted[separator..]))
+}
+
+fn format_datetime(value: &DateTime<Utc>, path: &str) -> Result<String, WriteError> {
+    // AutoSi retains milliseconds/microseconds/nanoseconds when present and
+    // uses Z for the UTC offset. Replace only the year to retain that precision.
+    let year = xsd_year(value, path)?;
+    let formatted = value.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+    replace_xsd_year(&formatted, &year, path)
+}
+
+fn format_date(value: &DateTime<Utc>, path: &str) -> Result<String, WriteError> {
     // These two XSD attributes/elements have type xsd:date, not dateTime.
-    value.format("%Y-%m-%d").to_string()
+    let year = xsd_year(value, path)?;
+    Ok(format!("{}-{:02}-{:02}", year, value.month(), value.day()))
 }
 
 fn sport_name(value: &Sport) -> &'static str {
@@ -766,6 +804,8 @@ fn course_point_type_name(value: &CoursePointType) -> &'static str {
 /// and text nodes preserve CR through `&#xD;`. Token_t-derived values are collapsed
 /// once for validation, identity, and emission; their raw lexical whitespace is not
 /// preserved. XML-1.0-forbidden characters produce a contextual model error.
+/// XSD date/dateTime values reject year 0000; expanded positive years omit the
+/// RFC3339 `+` prefix, while negative years use the XSD lexical form.
 /// See the crate README for the supported reader subset and model limitations.
 ///
 /// ```
@@ -857,7 +897,11 @@ fn write_activity<W: IoWrite>(
         ));
     }
     writer.start_attrs("Activity", &[("Sport", sport_name(&activity.sport))], path)?;
-    writer.element(path, "Id", &format_datetime(&activity.id))?;
+    writer.element(
+        path,
+        "Id",
+        &format_datetime(&activity.id, &field_path(path, "Id"))?,
+    )?;
     for (index, lap) in activity.laps.iter().enumerate() {
         write_activity_lap(
             writer,
@@ -889,7 +933,10 @@ fn write_activity_lap<W: IoWrite>(
     ensure_finite(&field_path(path, "DistanceMeters"), lap.distance_meters)?;
     writer.start_attrs(
         element,
-        &[("StartTime", &format_datetime(&lap.start_time))],
+        &[(
+            "StartTime",
+            &format_datetime(&lap.start_time, &field_path(path, "StartTime"))?,
+        )],
         path,
     )?;
     writer.float(path, "TotalTimeSeconds", lap.total_time_seconds)?;
@@ -949,7 +996,11 @@ fn write_track_point<W: IoWrite>(
     path: &str,
 ) -> Result<(), WriteError> {
     writer.start("Trackpoint", path)?;
-    writer.element(path, "Time", &format_datetime(&point.time))?;
+    writer.element(
+        path,
+        "Time",
+        &format_datetime(&point.time, &field_path(path, "Time"))?,
+    )?;
     if let Some(position) = &point.position {
         write_position(writer, position, "Position", &field_path(path, "Position"))?;
     }
@@ -1352,7 +1403,11 @@ fn write_workout<W: IoWrite>(
         )?;
     }
     if let Some(scheduled_on) = &workout.scheduled_on {
-        writer.element(path, "ScheduledOn", &format_date(scheduled_on))?;
+        writer.element(
+            path,
+            "ScheduledOn",
+            &format_date(scheduled_on, &field_path(path, "ScheduledOn"))?,
+        )?;
     }
     writer.optional_string(path, "Notes", &workout.notes)?;
     if let Some(creator) = &workout.creator {
@@ -1676,7 +1731,11 @@ fn write_course_point<W: IoWrite>(
     let point_type = required(&point.point_type, &field_path(path, "PointType"))?;
     writer.start("CoursePoint", path)?;
     writer.element(path, "Name", &name.emitted)?;
-    writer.element(path, "Time", &format_datetime(time))?;
+    writer.element(
+        path,
+        "Time",
+        &format_datetime(time, &field_path(path, "Time"))?,
+    )?;
     write_position(writer, position, "Position", &field_path(path, "Position"))?;
     writer.optional_float(path, "AltitudeMeters", &point.altitude_meters)?;
     writer.element(path, "PointType", course_point_type_name(point_type))?;
@@ -1747,7 +1806,11 @@ fn write_history_folder<W: IoWrite>(
         for (index, id) in refs.iter().enumerate() {
             let ref_path = indexed_path(&field_path(path, "ActivityRef"), index);
             writer.start("ActivityRef", &ref_path)?;
-            writer.element(&ref_path, "Id", &format_datetime(id))?;
+            writer.element(
+                &ref_path,
+                "Id",
+                &format_datetime(id, &field_path(&ref_path, "Id"))?,
+            )?;
             writer.end("ActivityRef", &ref_path)?;
         }
     }
@@ -1787,7 +1850,11 @@ fn write_multi_sport_folder<W: IoWrite>(
         for (index, id) in refs.iter().enumerate() {
             let ref_path = indexed_path(&field_path(path, "MultisportActivityRef"), index);
             writer.start("MultisportActivityRef", &ref_path)?;
-            writer.element(&ref_path, "Id", &format_datetime(id))?;
+            writer.element(
+                &ref_path,
+                "Id",
+                &format_datetime(id, &field_path(&ref_path, "Id"))?,
+            )?;
             writer.end("MultisportActivityRef", &ref_path)?;
         }
     }
@@ -1810,7 +1877,14 @@ fn write_week<W: IoWrite>(
     path: &str,
 ) -> Result<(), WriteError> {
     let start_day = required(&week.start_day, &field_path(path, "StartDay"))?;
-    writer.start_attrs("Week", &[("StartDay", &format_date(start_day))], path)?;
+    writer.start_attrs(
+        "Week",
+        &[(
+            "StartDay",
+            &format_date(start_day, &field_path(path, "StartDay"))?,
+        )],
+        path,
+    )?;
     writer.optional_string(path, "Notes", &week.notes)?;
     writer.end("Week", path)
 }
@@ -1933,7 +2007,7 @@ fn write_multi_sport_session<W: IoWrite>(
         &field_path(path, "FirstSport.Activity"),
     )?;
     writer.start("MultiSportSession", path)?;
-    writer.element(path, "Id", &format_datetime(id))?;
+    writer.element(path, "Id", &format_datetime(id, &field_path(path, "Id"))?)?;
     writer.start("FirstSport", &field_path(path, "FirstSport"))?;
     write_activity(
         writer,

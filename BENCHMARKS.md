@@ -8,10 +8,11 @@
 
 ## Tests and XML validation
 
-- `rustup run 1.100.1 cargo test --locked --offline`: 8 existing reader unit tests, 17 writer integration tests, and 2 doc tests passed (exit 0).
+- `rustup run 1.100.1 cargo test --locked --offline`: 8 existing reader unit tests, 20 writer integration tests, and 2 doc tests passed (exit 0).
 - Actual writer-produced documents were validated with the official Garmin TrainingCenterDatabase v2 and ActivityExtension v2 XSDs using `lxml 6.2.1`; all passed. The full-model document is 48,642 bytes. The distinct `"A\tB"`/`"A B"` sibling-folder document is 48,608 bytes. Separate documents covering all four folder attribute types, text CR preservation, and canonical token/source values also passed. Each document's 32 extracted TPX/LX nodes passed the ActivityExtension v2 XSD. `xmllint --noout` passed for the final documents.
 - The second reviewer's pre-correction probe reported `write -> Ok(())` with raw `A\tB` and `A B` folder attributes followed by XSD `CVC_IDC` duplicate key-sequence `['A B']`. The option-A correction emits numeric whitespace references and uses exact parsed identity; the final actual writer document passes the same official XSD. This before/after distinction is recorded separately from any hand-built design probe.
 - Token_t-derived names, source names, build `Time`/`Builder`, `LangID`, `PartNumber`, and name references are emitted in canonical collapsed form; validation and key/keyref identity use the same collapsed value. `xsd:string` folder attributes preserve their exact parsed values.
+- Temporal regression tests cover year `0000` rejection with field paths for activity/lap/trackpoint times, workout `ScheduledOn`, course-point time, activity/multi-sport references and IDs, and week `StartDay`. Actual writer documents for year `10000` (without `+`) and negative year `-0001` also passed the official TCX and ActivityExtension XSDs; `xmllint --noout` exited 0.
 - Existing activity/author fixtures round-trip through the supported reader subset. This is not a claim of universal full-model round-trip or Garmin import compatibility.
 
 ## Criterion results
@@ -20,11 +21,11 @@ The final runs used `--sample-size 10`. Median values below are the `median.poin
 
 | Benchmark | Median | Samples | Outliers |
 | --- | ---: | ---: | --- |
-| read / existing fixture | 18.937 ms | 10 | 1 high mild |
-| read / synthetic large | 59.762 ms | 10 | 1 low severe |
-| write / existing fixture | 24.180 ms | 10 | 0 |
-| write / synthetic large | 118.717 ms | 10 | 1 low mild, 1 high mild |
-| write / whitespace_heavy | 118.545 ms | 10 | 0 |
+| read / existing fixture | 18.939 ms | 10 | 2 low severe, 1 high severe |
+| read / synthetic large | 60.072 ms | 10 | 1 high mild |
+| write / existing fixture | 23.983 ms | 10 | 2 low severe |
+| write / synthetic large | 115.301 ms | 10 | 1 low severe, 1 high mild |
+| write / whitespace_heavy | 117.749 ms | 10 | 1 low mild |
 
 The measurements showed substantial run-to-run variance on this environment. The approved change does not contain an owner-approved numeric write-performance target or required workload. These measurements are informational; performance acceptance remains pending that owner input.
 

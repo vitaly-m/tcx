@@ -963,6 +963,50 @@ fn collapsed_token_values_are_accepted() {
 }
 
 #[test]
+fn empty_and_whitespace_only_source_names_round_trip() {
+    for application_source in [true, false] {
+        for raw_name in ["", " \t\n\r "] {
+            let mut db = TrainingCenterDatabase {
+                folders: None,
+                activity_list: None,
+                workout_list: None,
+                course_list: None,
+                author: None,
+            };
+            let source = if application_source {
+                let mut value = application(BuildType::Release);
+                value.name = raw_name.to_string();
+                SourceType::Application(value)
+            } else {
+                let mut value = device();
+                value.name = raw_name.to_string();
+                SourceType::Device(value)
+            };
+            db.author = Some(source);
+
+            let xml = write_xml(&db);
+            assert!(
+                xml.contains("<Name></Name>") || xml.contains("<Name/>"),
+                "empty canonical source name was not emitted: {}",
+                xml
+            );
+            assert_well_formed(&xml);
+
+            let decoded = read(xml.as_bytes()).unwrap();
+            match (application_source, decoded.author) {
+                (true, Some(SourceType::Application(value))) => {
+                    assert_eq!(value.name, "");
+                }
+                (false, Some(SourceType::Device(value))) => {
+                    assert_eq!(value.name, "");
+                }
+                _ => panic!("author source type changed during round-trip"),
+            }
+        }
+    }
+}
+
+#[test]
 fn xsd_identity_constraints_are_checked() {
     let mut db = full_model();
     {

@@ -1175,13 +1175,6 @@ fn validate_application(
     application: &Application,
     path: &str,
 ) -> Result<ApplicationLexical, WriteError> {
-    if application.name.is_empty() {
-        return Err(WriteError::model(
-            field_path(path, "Name"),
-            "required text must not be empty",
-        ));
-    }
-
     // AbstractSource_t.Name, LangID_t, and PartNumber_t derive from Token_t,
     // whose whiteSpace facet is collapse. Validate the normalized lexical
     // value, not the raw string passed through validator's derive implementation.
@@ -1214,7 +1207,7 @@ fn write_application<W: IoWrite>(
     path: &str,
     lexical: &ApplicationLexical,
 ) -> Result<(), WriteError> {
-    writer.required_string(path, "Name", &lexical.name.emitted)?;
+    writer.element(path, "Name", &lexical.name.emitted)?;
     write_build(writer, &application.build, &field_path(path, "Build"))?;
     writer.required_string(path, "LangID", &lexical.lang_id.emitted)?;
     writer.required_string(path, "PartNumber", &lexical.part_number.emitted)?;
@@ -1227,7 +1220,7 @@ fn write_device<W: IoWrite>(
     path: &str,
     name: &LexicalValue,
 ) -> Result<(), WriteError> {
-    writer.required_string(path, "Name", &name.emitted)?;
+    writer.element(path, "Name", &name.emitted)?;
     writer.element(path, "UnitId", &device.unit_id.to_string())?;
     writer.element(path, "ProductID", &device.product_id.to_string())?;
     write_version(writer, &device.version, &field_path(path, "Version"))

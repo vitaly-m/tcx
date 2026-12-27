@@ -8,11 +8,12 @@
 
 ## Tests and XML validation
 
-- `rustup run 1.100.1 cargo test --locked --offline`: 8 existing reader unit tests, 20 writer integration tests, and 2 doc tests passed (exit 0).
+- `rustup run 1.100.1 cargo test --locked --offline`: 8 existing reader unit tests, 21 writer integration tests, and 2 doc tests passed (exit 0).
 - Actual writer-produced documents were validated with the official Garmin TrainingCenterDatabase v2 and ActivityExtension v2 XSDs using `lxml 6.2.1`; all passed. The full-model document is 48,642 bytes. The distinct `"A\tB"`/`"A B"` sibling-folder document is 48,608 bytes. Separate documents covering all four folder attribute types, text CR preservation, and canonical token/source values also passed. Each document's 32 extracted TPX/LX nodes passed the ActivityExtension v2 XSD. `xmllint --noout` passed for the final documents.
 - The second reviewer's pre-correction probe reported `write -> Ok(())` with raw `A\tB` and `A B` folder attributes followed by XSD `CVC_IDC` duplicate key-sequence `['A B']`. The option-A correction emits numeric whitespace references and uses exact parsed identity; the final actual writer document passes the same official XSD. This before/after distinction is recorded separately from any hand-built design probe.
 - Token_t-derived names, source names, build `Time`/`Builder`, `LangID`, `PartNumber`, and name references are emitted in canonical collapsed form; validation and key/keyref identity use the same collapsed value. `xsd:string` folder attributes preserve their exact parsed values.
 - Temporal regression tests cover year `0000` rejection with field paths for activity/lap/trackpoint times, workout `ScheduledOn`, course-point time, activity/multi-sport references and IDs, and week `StartDay`. Actual writer documents for year `10000` (without `+`) and negative year `-0001` also passed the official TCX and ActivityExtension XSDs; `xmllint --noout` exited 0.
+- Empty and XML-whitespace-only Application/Device `Name` values were exercised through the actual public `write`/`read` round-trip. All four source-only documents produced by the writer passed the official TrainingCenterDatabase v2 XSD with both `xmllint` and `lxml 6.2.1` (exit 0); the probe was removed after validation.
 - Existing activity/author fixtures round-trip through the supported reader subset. This is not a claim of universal full-model round-trip or Garmin import compatibility.
 
 ## Criterion results
@@ -21,11 +22,11 @@ The final runs used `--sample-size 10`. Median values below are the `median.poin
 
 | Benchmark | Median | Samples | Outliers |
 | --- | ---: | ---: | --- |
-| read / existing fixture | 18.939 ms | 10 | 2 low severe, 1 high severe |
-| read / synthetic large | 60.072 ms | 10 | 1 high mild |
-| write / existing fixture | 23.983 ms | 10 | 2 low severe |
-| write / synthetic large | 115.301 ms | 10 | 1 low severe, 1 high mild |
-| write / whitespace_heavy | 117.749 ms | 10 | 1 low mild |
+| read / existing fixture | 18.701 ms | 10 | none |
+| read / synthetic large | 63.843 ms | 10 | 1 low mild |
+| write / existing fixture | 24.226 ms | 10 | 1 high mild |
+| write / synthetic large | 113.741 ms | 10 | none |
+| write / whitespace_heavy | 125.542 ms | 10 | 2 low severe |
 
 The measurements showed substantial run-to-run variance on this environment. The approved change does not contain an owner-approved numeric write-performance target or required workload. These measurements are informational; performance acceptance remains pending that owner input.
 
@@ -45,4 +46,4 @@ Both commands completed with exit 0.
 - `cargo fmt --all -- --check`, `cargo check --locked --offline --all-targets`, ordinary Clippy, tests, and `git diff --check` pass on Rust 1.100.1. Full formatting passes with the existing rustfmt-only `src/types.rs` import normalization; no reader/model logic was changed.
 - Ordinary Clippy exits 0 with existing reader/model warnings and no diagnostics in the changed writer/tests/benchmark files. Strict `cargo clippy --locked --offline --all-targets -- -D warnings` exits 101 on pre-existing reader/model lints; no new writer/test diagnostics were reported. The owner's strict-Clippy policy decision remains pending.
 - Numeric performance acceptance (task 3.3) and application imports (task 2.5) remain pending.
-- Fresh final review of the corrected implementation head `dd976bcc5ace4d64be0987be41fb5268a6746fc2` was accepted in HOME-75. Crate `quick_tcx 0.2.0` publication, the single final library PR, and guarded cleanup are final-delivery work in HOME-76; the application dependency update remains separate.
+- Fresh final review of implementation head `dd976bcc5ace4d64be0987be41fb5268a6746fc2` was accepted in HOME-75, but the HOME-76 review of `721a8f7bd580848249af772c5d59a378d7fa75a7` requested the empty/whitespace-only Token_t source-name correction. The new regression test and actual-writer official-XSD probe cover that correction; a fresh review of the corrected head is still required. Crate publication and final PR evidence remain HOME-76 delivery work; the application dependency update remains separate.

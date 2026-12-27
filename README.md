@@ -58,7 +58,10 @@ Validation, key/keyref identity, and emission all use the collapsed value; this
 includes workout/course/step/plan/course-point names, source names, build
 `Time`/`Builder`, `LangID`, `PartNumber`, and name references. Raw Token_t lexical
 whitespace is not preserved, and this normalization is part of the `full_model`
-write-coverage boundary rather than a universal round-trip guarantee.
+write-coverage boundary rather than a universal round-trip guarantee. Empty and
+XML-whitespace-only `Token_t` values, including `AbstractSource_t.Name`, collapse
+to an empty string and are emitted as empty elements rather than rejected as
+missing required text.
 
 ### `full_model` and round-trip boundary
 

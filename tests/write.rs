@@ -431,88 +431,89 @@ fn single_activity_db(id: DateTime<Utc>) -> TrainingCenterDatabase {
     }
 }
 
+fn assert_year_zero_activity_error(expected_path: &str, mutate: impl FnOnce(&mut Activity)) {
+    let mut db = single_activity_db(datetime(1));
+    mutate(&mut db.activity_list.as_mut().unwrap().activities[0]);
+    assert_model_error(&db, expected_path);
+}
+
+fn assert_year_zero_model_error(
+    expected_path: &str,
+    mutate: impl FnOnce(&mut TrainingCenterDatabase),
+) {
+    let mut db = full_model();
+    mutate(&mut db);
+    assert_model_error(&db, expected_path);
+}
+
 #[test]
 fn xsd_year_zero_is_rejected_with_field_context() {
-    let db = single_activity_db(datetime_at_year(0));
-    let error = write(&db, &mut Vec::new()).unwrap_err();
-    assert!(matches!(error, WriteError::Model { .. }), "{}", error);
-    assert!(
-        error.path().contains("Activity[0].Id"),
-        "unexpected path: {}",
-        error.path()
-    );
-
-    let mut db = single_activity_db(datetime(1));
-    db.activity_list.as_mut().unwrap().activities[0].laps[0].start_time = datetime_at_year(0);
-    assert_model_error(&db, "Lap[0].StartTime");
-
-    let mut db = single_activity_db(datetime(1));
-    db.activity_list.as_mut().unwrap().activities[0].laps[0].track_points[0].time =
-        datetime_at_year(0);
-    assert_model_error(&db, "Trackpoint[0].Time");
-
-    let mut db = full_model();
-    db.workout_list.as_mut().unwrap().workouts.as_mut().unwrap()[0].scheduled_on =
-        Some(datetime_at_year(0));
-    assert_model_error(&db, "ScheduledOn");
-
-    let mut db = full_model();
-    db.course_list.as_mut().unwrap().cources.as_mut().unwrap()[0]
-        .course_point
-        .as_mut()
-        .unwrap()
-        .time = Some(datetime_at_year(0));
-    assert_model_error(&db, "CoursePoint.Time");
-
-    let mut db = full_model();
-    db.folders
-        .as_mut()
-        .unwrap()
-        .history
-        .as_mut()
-        .unwrap()
-        .running
-        .as_mut()
-        .unwrap()
-        .activity_refs
-        .as_mut()
-        .unwrap()[0] = datetime_at_year(0);
-    assert_model_error(&db, "ActivityRef");
-
-    let mut db = full_model();
-    db.folders
-        .as_mut()
-        .unwrap()
-        .history
-        .as_mut()
-        .unwrap()
-        .multi_sport
-        .as_mut()
-        .unwrap()
-        .multisport_activity_refs
-        .as_mut()
-        .unwrap()[0] = datetime_at_year(0);
-    assert_model_error(&db, "MultisportActivityRef");
-
-    let mut db = full_model();
-    db.activity_list.as_mut().unwrap().multi_sport_sessions[0].id = Some(datetime_at_year(0));
-    assert_model_error(&db, "MultiSportSession[0].Id");
-
-    let mut db = full_model();
-    db.folders
-        .as_mut()
-        .unwrap()
-        .history
-        .as_mut()
-        .unwrap()
-        .running
-        .as_mut()
-        .unwrap()
-        .weeks
-        .as_mut()
-        .unwrap()[0]
-        .start_day = Some(datetime_at_year(0));
-    assert_model_error(&db, "StartDay");
+    assert_year_zero_activity_error("Activity[0].Id", |activity| {
+        activity.id = datetime_at_year(0);
+    });
+    assert_year_zero_activity_error("Lap[0].StartTime", |activity| {
+        activity.laps[0].start_time = datetime_at_year(0);
+    });
+    assert_year_zero_activity_error("Trackpoint[0].Time", |activity| {
+        activity.laps[0].track_points[0].time = datetime_at_year(0);
+    });
+    assert_year_zero_model_error("ScheduledOn", |db| {
+        db.workout_list.as_mut().unwrap().workouts.as_mut().unwrap()[0].scheduled_on =
+            Some(datetime_at_year(0));
+    });
+    assert_year_zero_model_error("CoursePoint.Time", |db| {
+        db.course_list.as_mut().unwrap().cources.as_mut().unwrap()[0]
+            .course_point
+            .as_mut()
+            .unwrap()
+            .time = Some(datetime_at_year(0));
+    });
+    assert_year_zero_model_error("ActivityRef", |db| {
+        db.folders
+            .as_mut()
+            .unwrap()
+            .history
+            .as_mut()
+            .unwrap()
+            .running
+            .as_mut()
+            .unwrap()
+            .activity_refs
+            .as_mut()
+            .unwrap()[0] = datetime_at_year(0);
+    });
+    assert_year_zero_model_error("MultisportActivityRef", |db| {
+        db.folders
+            .as_mut()
+            .unwrap()
+            .history
+            .as_mut()
+            .unwrap()
+            .multi_sport
+            .as_mut()
+            .unwrap()
+            .multisport_activity_refs
+            .as_mut()
+            .unwrap()[0] = datetime_at_year(0);
+    });
+    assert_year_zero_model_error("MultiSportSession[0].Id", |db| {
+        db.activity_list.as_mut().unwrap().multi_sport_sessions[0].id = Some(datetime_at_year(0));
+    });
+    assert_year_zero_model_error("StartDay", |db| {
+        db.folders
+            .as_mut()
+            .unwrap()
+            .history
+            .as_mut()
+            .unwrap()
+            .running
+            .as_mut()
+            .unwrap()
+            .weeks
+            .as_mut()
+            .unwrap()[0]
+            .start_day = Some(datetime_at_year(0));
+    });
 }
 
 #[test]

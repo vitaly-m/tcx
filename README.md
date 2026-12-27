@@ -86,9 +86,14 @@ For a local checkout, use a path dependency:
 quick_tcx = { path = "../tcx" }
 ```
 
-After the separately approved crate publication, consumers should use the published
-`quick_tcx` version in `[dependencies]`. This change does not publish a crate or update
-any application dependency; that is a separate final delivery stage.
+For the published crate release, consumers use:
+
+```toml
+[dependencies]
+quick_tcx = "0.2.0"
+```
+
+The application dependency update is a separate owner-approved follow-up.
 
 ## Verification boundary
 
